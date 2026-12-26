@@ -2,16 +2,16 @@ import os.path
 import time
 from functools import partial
 
+import src.utils as utils
 import torch
 import yaml
 from src.dataloaders.dataloader import custom_dataloader
 from src.datasets.yoloDataset import YOLODataset
-
-# import src.utils as utils
 from src.visualization.bbox import draw_bbox
 from torch import nn
 from torch.optim import lr_scheduler
 from torch.utils.data import DataLoader
+from torchmetrics.detection import MeanAveragePrecision
 from torchvision.models.detection import (
     SSDLite320_MobileNet_V3_Large_Weights,
     ssdlite320_mobilenet_v3_large,
@@ -53,7 +53,7 @@ def build_ppe_model():
         num_anchors=num_anchors,
         num_classes=nc + 1,
         norm_layer=norm_layer,
-    )
+    ) # Random initialization of weights in the head.
     return model
 
 
@@ -67,16 +67,11 @@ def evaluation_pipeline(model, X: torch.Tensor, annotations: dict[str, list]):
     """
     pass
 
-
-def training_pipeline(model: SSD, epochs: int, train_dataloader: DataLoader):
+def train_head(model: SSD, epochs: int, train_dataloader: DataLoader, validation_dataloader: DataLoader):
     """
-    The training pipeline for the model. Uses CosineAnnealingLR as LR scheduler
-    1. Set to training mode
-    2. Zero gradient
-    3. Forward pass
-    4. Loss computation
-    5. Backward propagation (for parameter x in the model, d(loss) / dx is computed and stored in x.grad)
-    6. Optimizer step (updates the value of x using the gradient x.grad)
+    Trains only the head keeping the backbone frozen. The head is initialized with random values and full training can
+    cause the loss gradients which are large and useless to propagate to the pretrained weights damaging them. We must
+    freeze the backbone and train only the head.
     :param model: ssdlite320_mobilenet_v3_large
     :param epochs: int
     :param train_dataloader: training dataloader created using custom collate fn
@@ -87,11 +82,14 @@ def training_pipeline(model: SSD, epochs: int, train_dataloader: DataLoader):
     * https://www.kaggle.com/code/fitrinabillarahmam/training-mobilenet-ssdlite-v3-large
     * https://docs.pytorch.org/docs/2.14/generated/torch.optim.lr_scheduler.CosineAnnealingLR.html
     """
-    optimizer = torch.optim.SGD(params=model.parameters(), lr=0.1, momentum=0.9)
+    for p in model.backbone.parameters(): # prevents gradient computation during loss.backward()
+        p.requires_grad = False
+    optimizer = torch.optim.SGD(params=model.head.parameters(), lr=0.01, momentum=0.9)
     cosine_lr_scheduler = lr_scheduler.CosineAnnealingLR(
         optimizer=optimizer, T_max=epochs
     )
     log = {"loss": [], "time": []}
+    max_mAP = -1
     for epoch in range(epochs):
         start_time = time.perf_counter()
         epoch_loss = 0
@@ -99,6 +97,7 @@ def training_pipeline(model: SSD, epochs: int, train_dataloader: DataLoader):
 
         # Training
         model.train()
+        model.backbone.eval()
         for batch_idx, batch in enumerate(prog_bar):
             images, labels = batch
 
@@ -118,9 +117,16 @@ def training_pipeline(model: SSD, epochs: int, train_dataloader: DataLoader):
 
             prog_bar.set_postfix(loss=f"{loss.item():.4f}")
 
-        # Validation
-
         cosine_lr_scheduler.step()
+
+        # Validation
+        validation_result = validation_pipeline(model, validation_dataloader)
+        if validation_result["map"] > max_mAP:
+            max_mAP = validation_result["map"]
+            os.makedirs("saved_model_weights", exist_ok=True)
+            torch.save(model.state_dict(), "./saved_model_weights/model_fine_tuned_head.pth")
+            print("BEST MODEL YET SAVED")
+        print(validation_result)
 
         # Testing
 
@@ -131,120 +137,136 @@ def training_pipeline(model: SSD, epochs: int, train_dataloader: DataLoader):
         log["time"].append(time_taken)
         print(f" Avg loss: {avg_loss} | Time: {time_taken * 1000:.3f}ms")
 
-    torch.save(model.state_dict(), "./saved_model_weights/model.pth")
+    model.head.eval()
 
+def train_full(model:SSD, epochs: int, train_dataloader: DataLoader, validation_dataloader: DataLoader):
+    """
+    After the head has been trained, now that the head has meaningful weights, we can start full training.
+    Lower lr for the backbone and greater lr for the head as we do not want the pretrained knowledge to fade.
+    :param model: ssdlite320_mobilenet_v3_large
+    :param epochs: int
+    :param train_dataloader: training dataloader created using custom collate fn
+    :return: None
+    """
+    model.load_state_dict(torch.load("./saved_model_weights/model_fine_tuned_head.pth"))
+    for p in model.backbone.parameters():
+        p.requires_grad = True
+    optimizer = torch.optim.SGD([
+        {"params": model.backbone.parameters(), "lr": 1e-3}, # lower lr for backbone
+        {"params": model.head.parameters(), "lr": 1e-2}
+    ], momentum=0.9)
+    cosine_lr_scheduler = lr_scheduler.CosineAnnealingLR(
+        optimizer=optimizer, T_max=epochs
+    )
+    log = {"loss": [], "time": []}
+    max_mAP = -1
+    for epoch in range(epochs):
+        start_time = time.perf_counter()
+        train_epoch_loss = 0
+        prog_bar = tqdm(train_dataloader, desc=f"Epoch {epoch + 1}", leave=False)
 
-def validation_pipeline(model: SSD, validation_dataloader: DataLoader):
-    model.eval()  # Turns the learning in layers off so that the model doesn't have a glimpse of the validation dataset
-    with torch.no_grad():
-        for batch_idx, batch in enumerate(validation_dataloader):
+        # Training
+        model.train()
+        for batch_idx, batch in enumerate(prog_bar):
             images, labels = batch
 
-            preds = model(images)
+            # zero gradients for each batch
+            optimizer.zero_grad()
+
+            # loss computation
+            loss_dict = model(images, labels)
+            loss = sum(loss for loss in loss_dict.values())
+            train_epoch_loss += loss.item()
+
+            # backward propagation
+            loss.backward()
+
+            # Optimizer step
+            optimizer.step()
+
+            prog_bar.set_postfix(loss=f"{loss.item():.4f}")
+
+        # Validation
+        validation_result = validation_pipeline(model, validation_dataloader)
+        if validation_result["map"] > max_mAP:
+            max_mAP = validation_result["map"]
+            os.makedirs("saved_model_weights", exist_ok=True)
+            torch.save(model.state_dict(), "./saved_model_weights/model_fully_fine_tuned.pth")
+            print("BEST MODEL YET SAVED")
+        print(validation_result)
+        cosine_lr_scheduler.step()
+
+        # Testing
+
+        end_time = time.perf_counter()
+        avg_loss = train_epoch_loss / len(train_dataloader)
+        time_taken = end_time - start_time
+        log["loss"].append(avg_loss)
+        log["time"].append(time_taken)
+        print(f" Avg loss: {avg_loss} | Time: {time_taken * 1000:.3f}ms")
+
+    model.eval()
+
+def validation_pipeline(model: SSD, validation_dataloader: DataLoader, class_names:list[str]=None):
+    """
+    Complete validation that computes mAP and AP per class
+    :param model: SSDLiteMobileNetV3
+    :param validation_dataloader: validation data
+    :param class_names: names of the class
+    :return: dictionary with map_50, map, per_class_ap
+    """
+    metric = MeanAveragePrecision(box_format="xyxy", iou_type="bbox", class_metrics=True)
+    model.eval()
+    with torch.no_grad():
+        for images, targets in validation_dataloader:
+            preds = model(images)          # list of {"boxes", "scores", "labels"}
+            metric.update(preds, targets)  # targets: list of {"boxes", "labels"}
+    results = metric.compute()
+
+    # Extract class IDs and their corresponding mAP (IoU=0.50:0.95)
+    classes = results["classes"].tolist()
+    map_per_class = results["map_per_class"].tolist()
+
+    per_class_ap = {}
+    for cls_id, ap in zip(classes, map_per_class):
+        name = class_names[cls_id - 1] if class_names else f"class_{cls_id - 1}"
+        per_class_ap[name] = ap
+
+    return {
+        "map_50": results["map_50"].item(),
+        "map": results["map"].item(),
+        "per_class_ap": per_class_ap
+    }
 
 
-def inference_engine(model: SSD, X: torch.Tensor):
-    path = "./saved_model_weights"
-    if not os.path.exists(f"{path}/model.pth"):
-        raise FileNotFoundError(f"No trained models found at {path}")
-    model.load_state_dict(torch.load(f="./saved_model_weights/model.pth"))
+def inference_engine(model: SSD, X: torch.Tensor, f):
+    if not os.path.exists(f):
+        raise FileNotFoundError(f"No trained models found at {f}")
+    model.load_state_dict(torch.load(f=f))
     return model(X)
-
-
-def export_to_onnx(model: SSD):
-    """
-    Function to convert the model to onnx
-    :param model: ssdlite320_mobilenet_v3_large
-    :return: None
-    """
-    model.eval()
-    input_tensor = torch.rand((1, 3, 64, 64), dtype=torch.float32)
-
-    torch.onnx.export(
-        model=model,
-        args=(input_tensor),
-        f="ssdlite320_mobilenet_v3.onnx",
-        input_names=["input"],
-        dynamo=False,  # supporting model export using TorchDynamo
-    )
-    print("Model exported to onnx")
-
-
-def parameter_calc(model):
-    """
-    Computes the total size of the model in MB
-    :param model: the CNN model for computing the total number of parameters
-    :return: (param_size: int, buffer_size: int, size_all_mb: int)
-    """
-    param_size = 0
-    for param in model.parameters():
-        param_size += (
-            param.nelement() * param.element_size()
-        )  # no.of elem * size of each element (4B here)
-    buffer_size = 0
-    for buffer in model.buffers():
-        buffer_size += buffer.nelement() * buffer.element_size()
-
-    size_all_mb = (param_size + buffer_size) / 1024**2
-    return (param_size, buffer_size, size_all_mb)
-
-
-def latency_calc(model, x=None):
-    """
-    Computes the latency for inference on each of the input image and returns mean and median latency
-    :param model: the CNN model for computing the total number of parameters
-    :param x: input tensor (can be None)
-    :return: mean and median latency
-    """
-    if x is None:
-        x = [torch.rand(3, 320, 320)]
-    model.eval()
-    latencies = []
-    for _ in range(10):
-        start = time.perf_counter()
-        with torch.no_grad():
-            _ = model(x)
-        end = time.perf_counter()
-        latencies.append(end - start)
-    mean = sum(latencies) / len(latencies)
-    median = sorted(latencies)[len(latencies) // 2]
-    return mean, median
-
-
-def write_metrics(model: SSD):
-    """
-    Writes the evaluation metrics into metrics.txt
-    :param model: ssdlite320_mobilenet_v3_large
-    :return: None
-    """
-    param_size, buffer_size, model_size = parameter_calc(model)
-    mean_lat, med_lat = latency_calc(model)
-    with open("metrics.txt", "w") as f:
-        f.write(f"Parameters size: {param_size}\n")
-        f.write(f"Buffers size: {buffer_size}\n")
-        f.write(f"Model size: {model_size:.3f}MB\n")
-        f.write(f"Inference mean latency: {mean_lat * 1000:.3f}ms\n")
-        f.write(f"Inference median latency: {med_lat * 1000:.3f}ms\n")
-
 
 if __name__ == "__main__":
     model = build_ppe_model()
-    if os.path.exists("./saved_model_weights/model.pth"):
-        model.load_state_dict(torch.load("./saved_model_weights/model.pth"))
+    saved_model_path = "./saved_model_weights/model_fully_fine_tuned.pth"
+    if os.path.exists(saved_model_path):
+        model.load_state_dict(torch.load(saved_model_path))
 
-    # transform_pipeline = v2.Compose(
-    #     [v2.ToImage(), v2.ToDtype(dtype=torch.float32, scale=True)]
-    # )
-    # train_dataset = YOLODataset(
-    #     root="../../../dataset/train", transforms=transform_pipeline
-    # )
-    # train_dataloader = custom_dataloader(train_dataset, 4, 0)
-    # training_pipeline(model, 1, train_dataloader)
+    transform_pipeline = v2.Compose(
+        [v2.ToImage(), v2.ToDtype(dtype=torch.float32, scale=True)]
+    )
+    train_dataset = YOLODataset(
+        root="../../../dataset/train", transforms=transform_pipeline
+    )
+    validation_dataset = YOLODataset(
+        root="../../../dataset/valid", transforms=transform_pipeline
+    )
+    test_dataset = YOLODataset(
+        root="../../../dataset/test", transforms=transform_pipeline
+    )
+    train_dataloader = custom_dataloader(train_dataset, 4, 0)
+    validation_dataloader = custom_dataloader(validation_dataset, 4, 0)
+    test_dataloader = custom_dataloader(test_dataset, 4, 0)
+    train_head(model, 1, train_dataloader, validation_dataloader)
+    train_full(model, 1, train_dataloader, validation_dataloader)
 
     model.eval()
-
-    x = [torch.rand(size=(3, 320, 320))] # Random image tensor
-    with torch.no_grad():
-        predictions = model(x)  # [{"boxes": torch.tensor, "scores": torch.tensor, "labels": torch.tensor}]
-    pred = predictions[0]
-    print(predictions)

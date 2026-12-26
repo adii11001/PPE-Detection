@@ -67,8 +67,9 @@ class YOLODataset(VisionDataset):
                 y_max = y_center + height / 2
 
                 boxes.append([x_min, y_min, x_max, y_max])
-                class_ids.append(int(class_id))
+                class_ids.append(int(class_id) + 1) # detectors treat 0 as background so does YOLO format
 
+        # when transform is applied to image, tv_tensors.BoundingBoxes automatically applies it to the bounding boxes
         bbox = tv_tensors.BoundingBoxes(
             data=torch.tensor(boxes),
             format="XYXY",
@@ -77,6 +78,7 @@ class YOLODataset(VisionDataset):
 
         if self.transform:
             image, bbox = self.transform(image, bbox) # transform both the box and the image (Geometric transformations)
+        class_ids = torch.tensor(class_ids)
         return image, {"labels": class_ids, "boxes": bbox}
 
 if __name__ == "__main__":
@@ -84,7 +86,7 @@ if __name__ == "__main__":
         [
             v2.Resize((224, 224)),
             v2.ToImage(),
-            v2.ToDtype(dtype=torch.float16, scale=True),
+            v2.ToDtype(dtype=torch.float32, scale=True),
             v2.Normalize(mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225]),
         ]
     )

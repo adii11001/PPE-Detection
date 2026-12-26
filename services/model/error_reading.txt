@@ -1,0 +1,18 @@
+C:\Users\admin\AppData\Roaming\Python\Python314\Scripts\uv.exe run C:/Users/admin/Desktop/git/PPE-Detection/.venv/Scripts/python.exe C:\Users\admin\Desktop\git\PPE-Detection\services\model\src\models\mobilenet_v3\mobilenet_v3.py
+Traceback (most recent call last):
+  File "C:\Users\admin\Desktop\git\PPE-Detection\services\model\src\models\mobilenet_v3\mobilenet_v3.py", line 205, in <module>
+    training_pipeline(model, 10, train_dataloader)
+    ~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "C:\Users\admin\Desktop\git\PPE-Detection\services\model\src\models\mobilenet_v3\mobilenet_v3.py", line 97, in training_pipeline
+    preds = model(images)
+  File "C:\Users\admin\Desktop\git\PPE-Detection\.venv\Lib\site-packages\torch\nn\modules\module.py", line 1783, in _wrapped_call_impl
+    return self._call_impl(*args, **kwargs)
+           ~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^
+  File "C:\Users\admin\Desktop\git\PPE-Detection\.venv\Lib\site-packages\torch\nn\modules\module.py", line 1794, in _call_impl
+    return forward_call(*args, **kwargs)
+  File "C:\Users\admin\Desktop\git\PPE-Detection\.venv\Lib\site-packages\torchvision\models\detection\ssd.py", line 331, in forward
+    torch._assert(False, "targets should not be none when in training mode")
+    ~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "C:\Users\admin\Desktop\git\PPE-Detection\.venv\Lib\site-packages\torch\__init__.py", line 2675, in _assert
+    raise AssertionError(message)
+AssertionError: targets should not be none when in training mode

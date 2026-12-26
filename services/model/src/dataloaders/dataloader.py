@@ -9,14 +9,20 @@ from tqdm import tqdm
 
 
 def custom_collate_fn(batch):
+    """
+    The default collate_fn demands the both the tensors in the batch be of the same dimensions. We write this collate
+    function to break this rule and create a batch with tensors of different dimensions.
+    :param batch: Batch is a list of dataset[idx: idx + batch_size] ((image, label))
+    :return: return
+    """
     batched_image_tensor = []
-    batched_label_tensor = []
+    batched_label_list = []
     for image, label in batch:
         batched_image_tensor.append(image)
-        batched_label_tensor.append(label)
+        batched_label_list.append(label) # {labels: list, bounding_box: list}
     batched_image_tensor = torch.stack(batched_image_tensor)
 
-    return (batched_image_tensor, batched_label_tensor)
+    return batched_image_tensor, batched_label_list
 
 def custom_dataloader(dataset: torchvision.datasets.VisionDataset,
                       batch_size: int,
@@ -33,8 +39,8 @@ if __name__ == "__main__":
         [
             v2.Resize((224, 224)),
             v2.RandomHorizontalFlip(),
-            v2.ToImage(),
-            v2.ToDtype(torch.float32, scale=True),
+            v2.ToImage(), # Converts PIL image, plain tensor to torchvision's Image tensor
+            v2.ToDtype(torch.float32, scale=True), # ToImage() converts to uint8 (0-255) this converts to float32 (0-1)
             v2.Normalize(mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225]),
         ]
     )
@@ -60,7 +66,7 @@ if __name__ == "__main__":
 
     pbar = tqdm(train_dataloader, desc="Training", unit="batch")
 
-    for batch_idx, batch in enumerate(pbar):
+    for batch_idx, batch in enumerate(pbar): # batch: [[image_tensors * 4], [{label, boxes} * 4]]
         if batch_idx % 10 == 0:
             pbar.set_postfix(
                 {
