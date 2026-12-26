@@ -67,24 +67,32 @@ def evaluation_pipeline(model, X: torch.Tensor, annotations: dict[str, list]):
     """
     pass
 
-def train_head(model: SSD, epochs: int, train_dataloader: DataLoader, validation_dataloader: DataLoader):
+def run_training_loop(model: SSD, epochs: int, train_dataloader: DataLoader, validation_dataloader: DataLoader,
+                      optimizer: torch.optim.Optimizer, checkpoint_path: str, freeze_backbone: bool):
     """
-    Trains only the head keeping the backbone frozen. The head is initialized with random values and full training can
-    cause the loss gradients which are large and useless to propagate to the pretrained weights damaging them. We must
-    freeze the backbone and train only the head.
+    The training loop shared by train_head and train_full. Uses CosineAnnealingLR as LR scheduler and validates after
+    every epoch, saving the weights whenever the validation mAP is the best so far.
+    1. Set to training mode
+    2. Zero gradient
+    3. Forward pass
+    4. Loss computation
+    5. Backward propagation (for parameter x in the model, d(loss) / dx is computed and stored in x.grad)
+    6. Optimizer step (updates the value of x using the gradient x.grad)
     :param model: ssdlite320_mobilenet_v3_large
     :param epochs: int
     :param train_dataloader: training dataloader created using custom collate fn
-    :return: None
+    :param validation_dataloader: validation dataloader created using custom collate fn
+    :param optimizer: optimizer holding the parameters that should be trained (and their learning rates)
+    :param checkpoint_path: where the best weights (by validation mAP) are saved
+    :param freeze_backbone: True -> no gradients for the backbone and its BatchNorm statistics are kept fixed
+    :return: log with the average training loss and the time taken for every epoch
 
     Sources:
     * https://discuss.pytorch.org/t/what-does-the-backward-function-do/9944/2
     * https://www.kaggle.com/code/fitrinabillarahmam/training-mobilenet-ssdlite-v3-large
     * https://docs.pytorch.org/docs/2.14/generated/torch.optim.lr_scheduler.CosineAnnealingLR.html
     """
-    for p in model.backbone.parameters(): # prevents gradient computation during loss.backward()
-        p.requires_grad = False
-    optimizer = torch.optim.SGD(params=model.head.parameters(), lr=0.01, momentum=0.9)
+    model.backbone.requires_grad_(not freeze_backbone)  # False prevents gradient computation during loss.backward()
     cosine_lr_scheduler = lr_scheduler.CosineAnnealingLR(
         optimizer=optimizer, T_max=epochs
     )
@@ -97,7 +105,8 @@ def train_head(model: SSD, epochs: int, train_dataloader: DataLoader, validation
 
         # Training
         model.train()
-        model.backbone.eval()
+        if freeze_backbone:
+            model.backbone.eval()  # must come after model.train(), otherwise the backbone BatchNorm is back in train mode
         for batch_idx, batch in enumerate(prog_bar):
             images, labels = batch
 
@@ -123,12 +132,10 @@ def train_head(model: SSD, epochs: int, train_dataloader: DataLoader, validation
         validation_result = validation_pipeline(model, validation_dataloader)
         if validation_result["map"] > max_mAP:
             max_mAP = validation_result["map"]
-            os.makedirs("saved_model_weights", exist_ok=True)
-            torch.save(model.state_dict(), "./saved_model_weights/model_fine_tuned_head.pth")
+            os.makedirs(os.path.dirname(checkpoint_path), exist_ok=True)
+            torch.save(model.state_dict(), checkpoint_path)
             print("BEST MODEL YET SAVED")
         print(validation_result)
-
-        # Testing
 
         end_time = time.perf_counter()
         avg_loss = epoch_loss / len(train_dataloader)
@@ -137,75 +144,51 @@ def train_head(model: SSD, epochs: int, train_dataloader: DataLoader, validation
         log["time"].append(time_taken)
         print(f" Avg loss: {avg_loss} | Time: {time_taken * 1000:.3f}ms")
 
-    model.head.eval()
+    # Testing
 
-def train_full(model:SSD, epochs: int, train_dataloader: DataLoader, validation_dataloader: DataLoader):
+    model.eval()
+    return log
+
+
+def train_head(model: SSD, epochs: int, train_dataloader: DataLoader, validation_dataloader: DataLoader):
+    """
+    Trains only the head keeping the backbone frozen. The head is initialized with random values and full training can
+    cause the loss gradients which are large and useless to propagate to the pretrained weights damaging them. We must
+    freeze the backbone and train only the head.
+    :param model: ssdlite320_mobilenet_v3_large
+    :param epochs: int
+    :param train_dataloader: training dataloader created using custom collate fn
+    :param validation_dataloader: validation dataloader created using custom collate fn
+    :return: log with the average training loss and the time taken for every epoch
+    """
+    optimizer = torch.optim.SGD(params=model.head.parameters(), lr=0.01, momentum=0.9)
+    return run_training_loop(
+        model, epochs, train_dataloader, validation_dataloader, optimizer,
+        checkpoint_path="./saved_model_weights/model_fine_tuned_head.pth",
+        freeze_backbone=True,
+    )
+
+
+def train_full(model: SSD, epochs: int, train_dataloader: DataLoader, validation_dataloader: DataLoader):
     """
     After the head has been trained, now that the head has meaningful weights, we can start full training.
     Lower lr for the backbone and greater lr for the head as we do not want the pretrained knowledge to fade.
     :param model: ssdlite320_mobilenet_v3_large
     :param epochs: int
     :param train_dataloader: training dataloader created using custom collate fn
-    :return: None
+    :param validation_dataloader: validation dataloader created using custom collate fn
+    :return: log with the average training loss and the time taken for every epoch
     """
     model.load_state_dict(torch.load("./saved_model_weights/model_fine_tuned_head.pth"))
-    for p in model.backbone.parameters():
-        p.requires_grad = True
     optimizer = torch.optim.SGD([
         {"params": model.backbone.parameters(), "lr": 1e-3}, # lower lr for backbone
         {"params": model.head.parameters(), "lr": 1e-2}
     ], momentum=0.9)
-    cosine_lr_scheduler = lr_scheduler.CosineAnnealingLR(
-        optimizer=optimizer, T_max=epochs
+    return run_training_loop(
+        model, epochs, train_dataloader, validation_dataloader, optimizer,
+        checkpoint_path="./saved_model_weights/model_fully_fine_tuned.pth",
+        freeze_backbone=False,
     )
-    log = {"loss": [], "time": []}
-    max_mAP = -1
-    for epoch in range(epochs):
-        start_time = time.perf_counter()
-        train_epoch_loss = 0
-        prog_bar = tqdm(train_dataloader, desc=f"Epoch {epoch + 1}", leave=False)
-
-        # Training
-        model.train()
-        for batch_idx, batch in enumerate(prog_bar):
-            images, labels = batch
-
-            # zero gradients for each batch
-            optimizer.zero_grad()
-
-            # loss computation
-            loss_dict = model(images, labels)
-            loss = sum(loss for loss in loss_dict.values())
-            train_epoch_loss += loss.item()
-
-            # backward propagation
-            loss.backward()
-
-            # Optimizer step
-            optimizer.step()
-
-            prog_bar.set_postfix(loss=f"{loss.item():.4f}")
-
-        # Validation
-        validation_result = validation_pipeline(model, validation_dataloader)
-        if validation_result["map"] > max_mAP:
-            max_mAP = validation_result["map"]
-            os.makedirs("saved_model_weights", exist_ok=True)
-            torch.save(model.state_dict(), "./saved_model_weights/model_fully_fine_tuned.pth")
-            print("BEST MODEL YET SAVED")
-        print(validation_result)
-        cosine_lr_scheduler.step()
-
-        # Testing
-
-        end_time = time.perf_counter()
-        avg_loss = train_epoch_loss / len(train_dataloader)
-        time_taken = end_time - start_time
-        log["loss"].append(avg_loss)
-        log["time"].append(time_taken)
-        print(f" Avg loss: {avg_loss} | Time: {time_taken * 1000:.3f}ms")
-
-    model.eval()
 
 def validation_pipeline(model: SSD, validation_dataloader: DataLoader, class_names:list[str]=None):
     """
